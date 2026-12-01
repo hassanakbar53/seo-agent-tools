@@ -57,17 +57,48 @@ class JsonLdExtractor(HTMLParser):
         if tag == "script" and self._in_ld:
             self.blocks.append("".join(self._buf)); self._in_ld, self._buf = False, None
 
-def collect_types(node, out, bad=None):
+def _context_terms(ctx):
+    """Yield (term, definition) pairs from a @context value: a dict, or a
+    list mixing dicts and remote URLs (string entries yield nothing)."""
+    if isinstance(ctx, dict):
+        yield from ctx.items()
+    elif isinstance(ctx, list):
+        for item in ctx:
+            yield from _context_terms(item)
+
+def collect_types(node, out, bad=None, notes=None, _json_keys=()):
     """Walk a parsed block recursively: @graph arrays, nested nodes
     (mainEntity, author, ...) and array-valued @type included.
     Only node types count: @context term definitions are skipped, a
     value object's @type (a datatype coercion, not a node) is skipped,
     and non-string @type members are reported in `bad` instead of
-    counting as coverage."""
+    counting as coverage.
+    A @context term defined as "@type" (or {"@id": "@type"}) is a
+    keyword alias: the node's type under that term's name counts.
+    A @context the script cannot resolve (a remote URL) may hide such
+    an alias, so a block with no type found and an unresolved context
+    is reported in `notes` for manual review, never as a plain NONE.
+    JSON literals are not nodes: the contents of an explicit
+    {"@type": "@json", "@value": {...}} object, and of a property a
+    @context term coerces to "@json", are never walked."""
     if isinstance(node, list):
-        for item in node: collect_types(item, out, bad)
+        for item in node: collect_types(item, out, bad, notes, _json_keys)
     elif isinstance(node, dict):
+        ctx = node.get("@context")
+        aliases, json_keys = set(), set(_json_keys)
+        unresolved = isinstance(ctx, str) or (
+            isinstance(ctx, list) and any(isinstance(c, str) for c in ctx))
+        for term, defn in _context_terms(ctx):
+            if defn == "@type" or (isinstance(defn, dict) and defn.get("@id") == "@type"):
+                aliases.add(term)
+            if isinstance(defn, dict) and defn.get("@type") == "@json":
+                json_keys.add(term)
         t = node.get("@type")
+        if t is None:
+            for term in aliases:
+                if term in node:
+                    t = node[term]
+                    break
         if "@value" not in node:
             if isinstance(t, list):
                 for m in t:
@@ -77,9 +108,14 @@ def collect_types(node, out, bad=None):
                 out.append(t)
             elif t is not None and bad is not None:
                 bad.append(t)
+        if t is None and unresolved and notes is not None:
+            notes.append(f"unresolved @context {ctx!r} — possible @type alias, check manually")
         for k, v in node.items():
-            if k != "@context":
-                collect_types(v, out, bad)
+            if k == "@context" or k in json_keys:
+                continue
+            if k == "@value" and t == "@json":
+                continue
+            collect_types(v, out, bad, notes, json_keys)
 
 html = open('/tmp/page.html').read()
 ext = JsonLdExtractor(); ext.feed(html)
@@ -89,15 +125,17 @@ for i, raw in enumerate(ext.blocks, 1):
         data = json.loads(raw)
     except json.JSONDecodeError as e:
         print(f"block {i}: INVALID JSON ({e})"); continue
-    types, bad = [], []
-    collect_types(data, types, bad)
+    types, bad, notes = [], [], []
+    collect_types(data, types, bad, notes)
     if bad:
         print(f"block {i}: INVALID @type value(s): {bad}")
+    if not types and notes:
+        print(f"block {i}: CHECK — " + "; ".join(dict.fromkeys(notes)))
     print(f"block {i}: types={types or 'NONE — no node in this block declares an @type'}")
 EOF
 ```
 
-Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
+Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. It also resolves `@type` keyword aliases defined in `@context` (a term defined as `"@type"` names the type under another key), never walks JSON-literal contents (an explicit `"@type": "@json"` value, or a property coerced to `@json` by its `@context` term), and reports a typeless block with an unresolvable (remote) `@context` as a manual check instead of a plain NONE — a hidden alias could be the type. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
 
 Repeat the fetch for every URL in the inventory, and record the raw block count per URL, not just the type names: a page can carry three blocks and still miss the type it needs, and a page can carry zero blocks while its template sibling carries five.
 
@@ -108,7 +146,7 @@ Also note schema.org microdata (`itemscope` / `itemtype`) where it exists — th
 Checklist:
 - [ ] Every URL in the inventory fetched live with `curl --http2`; status code recorded (a non-200 is a finding for the [technical-audit skill](../technical-audit/SKILL.md), not a schema result — do not record schema for a page that did not load).
 - [ ] Per URL: number of `application/ld+json` blocks, each block's `@type` values, and whether a top-level `@context` is declared.
-- [ ] Every block declares at least one typed node: check the nodes, not the wrapper — a block whose only top-level content is `@context` + `@graph` is valid when every node inside `@graph` declares its own `@type` (that is the one-block shape Step 5 prescribes for a page needing two types); a block with no typed node anywhere is a defect. The schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
+- [ ] Every block declares at least one typed node: check the nodes, not the wrapper — a block whose only top-level content is `@context` + `@graph` is valid when every node inside `@graph` declares its own `@type` (that is the one-block shape Step 5 prescribes for a page needing two types); a block with no typed node anywhere is a defect, unless its `@context` is a remote URL the script cannot resolve — then it is a manual check for a hidden `@type` alias, not a defect, until that question is settled. The schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
 - [ ] Microdata noted where present, or recorded as absent.
 - [ ] Duplicated blocks flagged: the same type emitted twice by layout + page is a defect, not coverage (Schema Markup Agent, `agents/SKILL.md` §3).
 
