@@ -31,29 +31,55 @@ from html.parser import HTMLParser
 class JsonLdExtractor(HTMLParser):
     """Collects only real <script type="application/ld+json"> elements.
     HTMLParser reports <!-- ... --> as comments, so a JSON-LD block
-    commented out in the markup never reaches handle_starttag."""
+    commented out in the markup never reaches handle_starttag.
+    Scripts inside <template> are inert, so they are skipped too.
+    A valueless type attribute yields None, and a tag may repeat the
+    attribute — HTML keeps the first value, so take it (or "")."""
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.blocks, self._buf, self._in_ld = [], None, False
+        self._template = 0
     def handle_starttag(self, tag, attrs):
-        if tag == "script" and dict(attrs).get("type", "").strip().lower() == "application/ld+json":
-            self._in_ld, self._buf = True, []
+        if tag == "template":
+            self._template += 1
+        if self._template:
+            return
+        if tag == "script":
+            type_val = next((v for k, v in attrs if k == "type"), None)
+            if (type_val or "").strip().lower() == "application/ld+json":
+                self._in_ld, self._buf = True, []
     def handle_data(self, data):
         if self._in_ld:
             self._buf.append(data)
     def handle_endtag(self, tag):
+        if tag == "template":
+            self._template = max(0, self._template - 1)
         if tag == "script" and self._in_ld:
             self.blocks.append("".join(self._buf)); self._in_ld, self._buf = False, None
 
-def collect_types(node, out):
+def collect_types(node, out, bad=None):
     """Walk a parsed block recursively: @graph arrays, nested nodes
-    (mainEntity, author, ...) and array-valued @type included."""
+    (mainEntity, author, ...) and array-valued @type included.
+    Only node types count: @context term definitions are skipped, a
+    value object's @type (a datatype coercion, not a node) is skipped,
+    and non-string @type members are reported in `bad` instead of
+    counting as coverage."""
     if isinstance(node, list):
-        for item in node: collect_types(item, out)
+        for item in node: collect_types(item, out, bad)
     elif isinstance(node, dict):
         t = node.get("@type")
-        out += t if isinstance(t, list) else ([t] if isinstance(t, str) else [])
-        for v in node.values(): collect_types(v, out)
+        if "@value" not in node:
+            if isinstance(t, list):
+                for m in t:
+                    if isinstance(m, str): out.append(m)
+                    elif bad is not None: bad.append(m)
+            elif isinstance(t, str):
+                out.append(t)
+            elif t is not None and bad is not None:
+                bad.append(t)
+        for k, v in node.items():
+            if k != "@context":
+                collect_types(v, out, bad)
 
 html = open('/tmp/page.html').read()
 ext = JsonLdExtractor(); ext.feed(html)
@@ -63,13 +89,15 @@ for i, raw in enumerate(ext.blocks, 1):
         data = json.loads(raw)
     except json.JSONDecodeError as e:
         print(f"block {i}: INVALID JSON ({e})"); continue
-    types = []
-    collect_types(data, types)
+    types, bad = [], []
+    collect_types(data, types, bad)
+    if bad:
+        print(f"block {i}: INVALID @type value(s): {bad}")
     print(f"block {i}: types={types or 'NONE — no node in this block declares an @type'}")
 EOF
 ```
 
-Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every `@type` value — string or array, top-level, inside `@graph`, or nested — per block. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot; treat its block count as a cross-check, not the inventory.)
+Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
 
 Repeat the fetch for every URL in the inventory, and record the raw block count per URL, not just the type names: a page can carry three blocks and still miss the type it needs, and a page can carry zero blocks while its template sibling carries five.
 
@@ -115,7 +143,7 @@ Evidence to record: the gap table (template URL, expected type, what is actually
 
 A type that is present but missing its required fields is barely better than absent: the repo's own schema checker tests every detected type against this table (`tools/src/lib/seo-tools.ts`, `REQUIRED_FIELDS`), and Google's Rich Results Test does the same.
 
-Know the checker's limits before you trust a pass. `analyzeSchema` checks only the **first node** of each type, so a second `Article` missing `headline` passes unseen; and it skips types absent from `REQUIRED_FIELDS` entirely (`Attorney`, `ItemList`, …), so those types are never field-checked by the tool. Check **every node** of each type, not just the first, and for any expected type missing from the table, check its required fields by hand — but not against schema.org: schema.org defines no mandatory properties, so there is nothing to look up there. Use the applicable consumer's requirements instead: for a type Google supports as a rich result (`Product`, `FAQPage`, `Recipe`, `Event`, …), the required properties in Google Search Central's documentation for that rich-result type (for an `ItemList` carousel, `itemListElement` with `ListItem` items); for a type no consumer requires fields for (`Attorney` has no Google rich-result type), record explicitly that no required-field check applies and why — never invent a requirement. Either way, record the manual check — a type the checker never looked at is not a pass. Google's Rich Results Test is narrower still: it only validates types Google supports as rich results, so it does not replace this table for types it does not support.
+Know the checker's limits before you trust a pass. `analyzeSchema` checks only the **first node** of each type, so a second `Article` missing `headline` passes unseen; and it skips types absent from `REQUIRED_FIELDS` entirely (`Attorney`, `ItemList`, …), so those types are never field-checked by the tool. Check **every node** of each type, not just the first, and for any expected type missing from the table, check its required fields by hand — but not against schema.org: schema.org defines no mandatory properties, so there is nothing to look up there. Use the applicable consumer's requirements instead: for a type Google supports as a rich result (`Product`, `FAQPage`, `Recipe`, `Event`, …), the required properties in Google Search Central's documentation for that rich-result type (for an `ItemList` carousel, `itemListElement` with `ListItem` items); for a type no consumer requires fields for, record explicitly that no required-field check applies and why — but check parent-type requirements first: `Attorney` is a `LocalBusiness` subtype, so Google's Local Business rich-result requirements (`name` and `address`) apply to it — never invent a requirement, and never record "no check applies" while a parent type's requirements are still unmet. Either way, record the manual check — a type the checker never looked at is not a pass. Google's Rich Results Test is narrower still: it only validates types Google supports as rich results, so it does not replace this table for types it does not support.
 
 | Type | Required field(s) |
 |---|---|
@@ -134,7 +162,7 @@ Beyond the table, the Schema Markup Agent (`agents/SKILL.md` §3) checks two thi
 Checklist:
 - [ ] Every detected type tested against the table above; missing fields listed per type and URL.
 - [ ] Every node of each type checked, not just the first — a later node missing a required field is a failure, not a pass.
-- [ ] Types absent from `REQUIRED_FIELDS` field-checked by hand against the applicable consumer requirements (Google Search Central for rich-result types; explicitly recorded as "no required-field check applies" where no consumer requires fields) and the manual check recorded — never recorded as a checker pass.
+- [ ] Types absent from `REQUIRED_FIELDS` field-checked by hand against the applicable consumer requirements (Google Search Central for rich-result types, including parent-type requirements — `LocalBusiness` for `Attorney`; explicitly recorded as "no required-field check applies" where neither the type nor any parent type has applicable requirements) and the manual check recorded — never recorded as a checker pass.
 - [ ] `Article` / `BlogPosting` checked for date + author as well as `headline`.
 - [ ] `FAQPage` checked for `acceptedAnswer` text on every `mainEntity` entry.
 - [ ] Local pages checked for `address`, `phone`, and `openingHours` where publicly true, not just `name`.
