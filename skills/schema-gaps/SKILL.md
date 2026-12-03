@@ -89,9 +89,12 @@ def collect_types(node, out, bad=None, notes=None, _json_keys=()):
     keyword alias: the node's type under that term's name counts.
     A @context the script cannot resolve (a remote URL other than the
     standard https://schema.org context, which defines no aliases) may
-    hide such an alias, so a block with no type found and an unresolved
-    context is reported in `notes` for manual review, never as a plain
-    NONE.
+    hide such an alias, so a block with an unresolved context is
+    reported in `notes` for manual review: with no type found it is
+    never a plain NONE (an empty "@type": [] counts as no type found),
+    and types found alongside it are unverified until the check — the
+    remote context could coerce the property holding them to "@json",
+    making them JSON data rather than nodes.
     JSON literals are not nodes: the contents of an explicit
     {"@type": "@json", "@value": {...}} object, and of a property a
     @context term coerces to "@json", are never walked. Coercions are
@@ -135,7 +138,9 @@ def collect_types(node, out, bad=None, notes=None, _json_keys=()):
                 out.append(t)
             elif t is not None and bad is not None:
                 bad.append(t)
-        if t is None and unresolved and notes is not None:
+        if (t is None or t == []) and unresolved and notes is not None:
+            # An empty "@type": [] declares no type, same as a missing
+            # @type — the unresolved context may still hide an alias.
             notes.append(f"unresolved @context {ctx!r} — possible @type alias, check manually")
         for k, v in node.items():
             if k == "@context" or k in json_keys:
@@ -160,12 +165,17 @@ for i, raw in enumerate(ext.blocks, 1):
         # Unresolved context: the type is unknown until the manual check,
         # so report CHECK on its own — a NONE here would contradict it.
         print(f"block {i}: CHECK — " + "; ".join(dict.fromkeys(notes)))
+    elif notes:
+        # Types were found, but the unresolved context may coerce the
+        # property holding them to @json (JSON data, not a node) — report
+        # them as unverified, not confirmed coverage.
+        print(f"block {i}: types={types} — CHECK (types unverified) — " + "; ".join(dict.fromkeys(notes)))
     else:
         print(f"block {i}: types={types or 'NONE — no node in this block declares an @type'}")
 EOF
 ```
 
-Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. It also resolves `@type` keyword aliases defined in `@context` (a term defined as `"@type"` names the type under another key), never walks JSON-literal contents (an explicit `"@type": "@json"` value, or a property coerced to `@json` by its `@context` term — a nested `@context` that redefines the term, or resets the context with `null`, lifts the coercion below that node), and reports a typeless block with an unresolvable (remote) `@context` as a manual check instead of a plain NONE — a hidden alias could be the type. The standard `https://schema.org` context defines no aliases, so it never triggers a manual check. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
+Do not use `grep` — or a regex over the raw HTML — for this: a regex misses `"@type": ["Product", "Thing"]` (array-valued types), counts matching type strings instead of blocks, and counts JSON-LD inside HTML comments (`<!-- ... -->`) as live markup, so a valid type can look absent, the block count comes out wrong, and a commented-out block can hide a real gap. The parser above extracts only real `<script type="application/ld+json">` elements, reports the block count, and collects every node `@type` value — string or array, top-level, inside `@graph`, or nested — per block. It skips `@context` term definitions and value-object `@type`s (neither is a node type) and flags non-string `@type` members as invalid instead of counting them as coverage. It also resolves `@type` keyword aliases defined in `@context` (a term defined as `"@type"` names the type under another key), never walks JSON-literal contents (an explicit `"@type": "@json"` value, or a property coerced to `@json` by its `@context` term — a nested `@context` that redefines the term, or resets the context with `null`, lifts the coercion below that node), and reports a typeless block with an unresolvable (remote) `@context` as a manual check instead of a plain NONE — a hidden alias could be the type. A block whose types sit under an unresolvable `@context` is reported the same way, with its types marked unverified until that check settles it: the remote context could coerce the property holding them to `@json`, so a recorded type may be JSON data rather than a node. An empty `"@type": []` counts as no type found for this check. The standard `https://schema.org` context defines no aliases, so it never triggers a manual check. (The repo's own schema checker, `analyzeSchema` in `tools/src/lib/seo-tools.ts`, walks parsed blocks the same recursive way — but it still extracts blocks with a regex, so it shares the commented-script blind spot, and its walk likewise descends into `@context`, so a term coercion such as `"@type": "@id"` can appear in its type list; treat its block count and type list as a cross-check, not the inventory.)
 
 Repeat the fetch for every URL in the inventory, and record the raw block count per URL, not just the type names: a page can carry three blocks and still miss the type it needs, and a page can carry zero blocks while its template sibling carries five.
 
@@ -176,7 +186,7 @@ Also note schema.org microdata (`itemscope` / `itemtype`) where it exists — th
 Checklist:
 - [ ] Every URL in the inventory fetched live with `curl --http2`; status code recorded (a non-200 is a finding for the [technical-audit skill](../technical-audit/SKILL.md), not a schema result — do not record schema for a page that did not load).
 - [ ] Per URL: number of `application/ld+json` blocks, each block's `@type` values, and whether a top-level `@context` is declared.
-- [ ] Every block declares at least one typed node: check the nodes, not the wrapper — a block whose only top-level content is `@context` + `@graph` is valid when every node inside `@graph` declares its own `@type` (that is the one-block shape Step 5 prescribes for a page needing two types); a block with no typed node anywhere is a defect, unless its `@context` is a remote URL the script cannot resolve (other than the standard `https://schema.org` context, which defines no aliases) — then it is a manual check for a hidden `@type` alias, not a defect, until that question is settled. The schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
+- [ ] Every block declares at least one typed node: check the nodes, not the wrapper — a block whose only top-level content is `@context` + `@graph` is valid when every node inside `@graph` declares its own `@type` (that is the one-block shape Step 5 prescribes for a page needing two types); a block with no typed node anywhere is a defect, unless its `@context` is a remote URL the script cannot resolve (other than the standard `https://schema.org` context, which defines no aliases) — then it is a manual check for a hidden `@type` alias, not a defect, until that question is settled. A block whose types were found under an unresolvable `@context` is a manual check too — the types are unverified (a remote coercion could make them JSON data, not nodes) until settled. The schema checker only warns when a page has no typed node at all, so a typeless block sitting next to a typed one is not flagged by the tool.
 - [ ] Microdata noted where present, or recorded as absent.
 - [ ] Duplicated blocks flagged: the same type emitted twice by layout + page is a defect, not coverage (Schema Markup Agent, `agents/SKILL.md` §3).
 
